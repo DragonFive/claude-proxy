@@ -23,6 +23,11 @@ type ChannelScheduler struct {
 	geminiMetricsManager    *metrics.MetricsManager // Gemini 渠道指标
 	traceAffinity           *session.TraceAffinityManager
 	urlManager              *warmup.URLManager // URL 管理器（非阻塞，动态排序）
+
+	// 优先级队列管理器
+	messagesPriorityQueues  *PriorityQueueManager // Messages 渠道优先级队列
+	responsesPriorityQueues *PriorityQueueManager // Responses 渠道优先级队列
+	geminiPriorityQueues    *PriorityQueueManager // Gemini 渠道优先级队列
 }
 
 // NewChannelScheduler 创建多渠道调度器
@@ -34,14 +39,22 @@ func NewChannelScheduler(
 	traceAffinity *session.TraceAffinityManager,
 	urlMgr *warmup.URLManager,
 ) *ChannelScheduler {
-	return &ChannelScheduler{
+	scheduler := &ChannelScheduler{
 		configManager:           cfgManager,
 		messagesMetricsManager:  messagesMetrics,
 		responsesMetricsManager: responsesMetrics,
 		geminiMetricsManager:    geminiMetrics,
 		traceAffinity:           traceAffinity,
 		urlManager:              urlMgr,
+		messagesPriorityQueues:  NewPriorityQueueManager(),
+		responsesPriorityQueues: NewPriorityQueueManager(),
+		geminiPriorityQueues:    NewPriorityQueueManager(),
 	}
+
+	// 初始化时构建优先级队列
+	scheduler.RebuildPriorityQueues()
+
+	return scheduler
 }
 
 // getMetricsManager 根据类型获取对应的指标管理器
@@ -52,15 +65,52 @@ func (s *ChannelScheduler) getMetricsManager(isResponses bool) *metrics.MetricsM
 	return s.messagesMetricsManager
 }
 
+// getPriorityQueues 根据类型获取对应的优先级队列管理器
+func (s *ChannelScheduler) getPriorityQueues(isResponses bool) *PriorityQueueManager {
+	if isResponses {
+		return s.responsesPriorityQueues
+	}
+	return s.messagesPriorityQueues
+}
+
+// RebuildPriorityQueues 重建所有优先级队列
+// 应在配置变更时调用
+func (s *ChannelScheduler) RebuildPriorityQueues() {
+	// 重建 Messages 优先级队列
+	messagesChannels := s.getActiveChannels(false)
+	s.messagesPriorityQueues.RebuildFromChannels(messagesChannels)
+	log.Printf("[Scheduler-Queue] 重建 Messages 优先级队列: %d 个优先级", len(s.messagesPriorityQueues.SortedPriorities()))
+
+	// 重建 Responses 优先级队列
+	responsesChannels := s.getActiveChannels(true)
+	s.responsesPriorityQueues.RebuildFromChannels(responsesChannels)
+	log.Printf("[Scheduler-Queue] 重建 Responses 优先级队列: %d 个优先级", len(s.responsesPriorityQueues.SortedPriorities()))
+
+	// 重建 Gemini 优先级队列
+	geminiChannels := s.getActiveGeminiChannels()
+	s.geminiPriorityQueues.RebuildFromChannels(geminiChannels)
+	log.Printf("[Scheduler-Queue] 重建 Gemini 优先级队列: %d 个优先级", len(s.geminiPriorityQueues.SortedPriorities()))
+}
+
+// GetPriorityQueuesStats 获取优先级队列统计信息
+func (s *ChannelScheduler) GetPriorityQueuesStats() map[string]interface{} {
+	return map[string]interface{}{
+		"messages":  s.messagesPriorityQueues.GetStats(),
+		"responses": s.responsesPriorityQueues.GetStats(),
+		"gemini":    s.geminiPriorityQueues.GetStats(),
+	}
+}
+
 // SelectionResult 渠道选择结果
 type SelectionResult struct {
 	Upstream     *config.UpstreamConfig
 	ChannelIndex int
+	Priority     int    // 渠道优先级（用于亲和性绑定）
 	Reason       string // 选择原因（用于日志）
 }
 
 // SelectChannel 选择最佳渠道
-// 优先级: 促销期渠道 > Trace亲和（促销渠道失败时回退） > 渠道优先级顺序
+// 优先级: 促销期渠道 > Trace亲和 > 优先级队列 Round Robin
 func (s *ChannelScheduler) SelectChannel(
 	ctx context.Context,
 	userID string,
@@ -76,8 +126,9 @@ func (s *ChannelScheduler) SelectChannel(
 		return nil, fmt.Errorf("没有可用的活跃渠道")
 	}
 
-	// 获取对应类型的指标管理器
+	// 获取对应类型的指标管理器和优先级队列
 	metricsManager := s.getMetricsManager(isResponses)
+	priorityQueues := s.getPriorityQueues(isResponses)
 
 	// 0. 检查促销期渠道（最高优先级，绕过健康检查）
 	promotedChannel := s.findPromotedChannel(activeChannels, isResponses)
@@ -90,6 +141,7 @@ func (s *ChannelScheduler) SelectChannel(
 			return &SelectionResult{
 				Upstream:     upstream,
 				ChannelIndex: promotedChannel.Index,
+				Priority:     promotedChannel.Priority,
 				Reason:       "promotion_priority",
 			}, nil
 		} else if upstream != nil {
@@ -101,22 +153,33 @@ func (s *ChannelScheduler) SelectChannel(
 
 	// 1. 检查 Trace 亲和性（促销渠道失败时或无促销渠道时）
 	if userID != "" {
-		if preferredIdx, ok := s.traceAffinity.GetPreferredChannel(userID); ok {
-			for _, ch := range activeChannels {
-				if ch.Index == preferredIdx && !failedChannels[preferredIdx] {
-					// 检查渠道状态：只有 active 状态才使用亲和性
-					if ch.Status != "active" {
-						log.Printf("[Scheduler-Affinity] 跳过亲和渠道 [%d] %s: 状态为 %s (user: %s)", preferredIdx, ch.Name, ch.Status, maskUserID(userID))
-						continue
-					}
-					// 检查渠道是否健康
-					upstream := s.getUpstreamByIndex(preferredIdx, isResponses)
+		if affinity, ok := s.traceAffinity.GetAffinity(userID); ok {
+			preferredIdx := affinity.ChannelIndex
+			if !failedChannels[preferredIdx] {
+				// 检查亲和渠道是否可用
+				upstream := s.getUpstreamByIndex(preferredIdx, isResponses)
+				if upstream != nil && metricsManager.IsChannelHealthyWithKeys(upstream.BaseURL, upstream.APIKeys) {
+					log.Printf("[Scheduler-Affinity] Trace亲和选择渠道: [%d] %s (user: %s, priority: %d)", preferredIdx, upstream.Name, maskUserID(userID), affinity.Priority)
+					return &SelectionResult{
+						Upstream:     upstream,
+						ChannelIndex: preferredIdx,
+						Priority:     affinity.Priority,
+						Reason:       "trace_affinity",
+					}, nil
+				}
+			}
+
+			// 亲和渠道不可用，尝试同优先级内的其他渠道（Round Robin）
+			if affinity.Priority > 0 {
+				if nextIdx, ok := priorityQueues.GetNextInPriority(affinity.Priority, failedChannels); ok {
+					upstream := s.getUpstreamByIndex(nextIdx, isResponses)
 					if upstream != nil && metricsManager.IsChannelHealthyWithKeys(upstream.BaseURL, upstream.APIKeys) {
-						log.Printf("[Scheduler-Affinity] Trace亲和选择渠道: [%d] %s (user: %s)", preferredIdx, upstream.Name, maskUserID(userID))
+						log.Printf("[Scheduler-Affinity-Fallback] 亲和渠道不可用，同优先级 Round Robin: [%d] %s (user: %s, priority: %d)", nextIdx, upstream.Name, maskUserID(userID), affinity.Priority)
 						return &SelectionResult{
 							Upstream:     upstream,
-							ChannelIndex: preferredIdx,
-							Reason:       "trace_affinity",
+							ChannelIndex: nextIdx,
+							Priority:     affinity.Priority,
+							Reason:       "affinity_fallback_same_priority",
 						}, nil
 					}
 				}
@@ -124,37 +187,25 @@ func (s *ChannelScheduler) SelectChannel(
 		}
 	}
 
-	// 2. 按优先级遍历活跃渠道
-	for _, ch := range activeChannels {
-		// 跳过本次请求已经失败的渠道
-		if failedChannels[ch.Index] {
-			continue
+	// 2. 按优先级队列 Round Robin 选择
+	for _, priority := range priorityQueues.SortedPriorities() {
+		getUpstreamFunc := func(idx int) *config.UpstreamConfig {
+			return s.getUpstreamByIndex(idx, isResponses)
 		}
 
-		// 跳过非 active 状态的渠道（suspended 等）
-		if ch.Status != "active" {
-			log.Printf("[Scheduler-Channel] 跳过非活跃渠道: [%d] %s (状态: %s)", ch.Index, ch.Name, ch.Status)
-			continue
+		channelIdx, ok := priorityQueues.GetNextHealthyChannel(priority, failedChannels, metricsManager, getUpstreamFunc)
+		if ok {
+			upstream := s.getUpstreamByIndex(channelIdx, isResponses)
+			if upstream != nil {
+				log.Printf("[Scheduler-RoundRobin] 选择渠道: [%d] %s (优先级: %d)", channelIdx, upstream.Name, priority)
+				return &SelectionResult{
+					Upstream:     upstream,
+					ChannelIndex: channelIdx,
+					Priority:     priority,
+					Reason:       "priority_round_robin",
+				}, nil
+			}
 		}
-
-		upstream := s.getUpstreamByIndex(ch.Index, isResponses)
-		if upstream == nil || len(upstream.APIKeys) == 0 {
-			continue
-		}
-
-		// 跳过失败率过高的渠道（已熔断或即将熔断）
-		if !metricsManager.IsChannelHealthyWithKeys(upstream.BaseURL, upstream.APIKeys) {
-			failureRate := metricsManager.CalculateChannelFailureRate(upstream.BaseURL, upstream.APIKeys)
-			log.Printf("[Scheduler-Channel] 警告: 跳过不健康渠道: [%d] %s (失败率: %.1f%%)", ch.Index, ch.Name, failureRate*100)
-			continue
-		}
-
-		log.Printf("[Scheduler-Channel] 选择渠道: [%d] %s (优先级: %d)", ch.Index, upstream.Name, ch.Priority)
-		return &SelectionResult{
-			Upstream:     upstream,
-			ChannelIndex: ch.Index,
-			Reason:       "priority_order",
-		}, nil
 	}
 
 	// 3. 所有健康渠道都失败，选择失败率最低的作为降级
@@ -316,6 +367,14 @@ func (s *ChannelScheduler) RecordFailure(baseURL, apiKey string, isResponses boo
 func (s *ChannelScheduler) SetTraceAffinity(userID string, channelIndex int) {
 	if userID != "" {
 		s.traceAffinity.SetPreferredChannel(userID, channelIndex)
+	}
+}
+
+// SetTraceAffinityWithPriority 设置 Trace 亲和（带优先级）
+// 用于优先级队列负载均衡时记录渠道所属优先级，便于同优先级内降级
+func (s *ChannelScheduler) SetTraceAffinityWithPriority(userID string, channelIndex int, priority int) {
+	if userID != "" {
+		s.traceAffinity.SetPreferredChannelWithPriority(userID, channelIndex, priority)
 	}
 }
 

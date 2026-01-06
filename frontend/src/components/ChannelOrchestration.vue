@@ -52,9 +52,35 @@
               <v-icon size="small" color="grey">mdi-drag-vertical</v-icon>
             </div>
 
-            <!-- 优先级序号 -->
+            <!-- 优先级序号（可点击快速修改） -->
             <div class="priority-number" @click.stop>
-              <span class="text-caption font-weight-bold">{{ index + 1 }}</span>
+              <v-menu>
+                <template #activator="{ props: menuProps }">
+                  <div
+                    v-bind="menuProps"
+                    class="priority-badge"
+                    :class="`priority-L${element.priority ?? 1}`"
+                  >
+                    <span class="text-caption font-weight-bold">L{{ element.priority ?? 1 }}</span>
+                  </div>
+                </template>
+                <v-list density="compact" min-width="140">
+                  <v-list-subheader>快速调整优先级</v-list-subheader>
+                  <v-list-item
+                    v-for="p in 7"
+                    :key="p"
+                    @click="setPriority(element.index, p)"
+                    :active="element.priority === p"
+                  >
+                    <template #prepend>
+                      <v-chip size="x-small" :color="getPriorityBadgeColor(p)" class="mr-2">
+                        L{{ p }}
+                      </v-chip>
+                    </template>
+                    <v-list-item-title>{{ getPriorityLabel(p) }}</v-list-item-title>
+                  </v-list-item>
+                </v-list>
+              </v-menu>
             </div>
 
             <!-- 状态指示器 -->
@@ -716,6 +742,39 @@ const handleDeleteChannel = (channel: Channel) => {
   emit('delete', channel.index)
 }
 
+// 获取优先级标签
+const getPriorityLabel = (level: number): string => {
+  const labels = ['最高优先级', '高优先级', '中高优先级', '中等优先级', '中低优先级', '低优先级', '最低优先级']
+  return labels[level - 1] || '未知'
+}
+
+// 获取优先级徽章颜色
+const getPriorityBadgeColor = (level: number): string => {
+  const colors = ['success', 'success', 'info', 'primary', 'warning', 'error', 'grey']
+  return colors[level - 1] || 'primary'
+}
+
+// 设置渠道优先级
+const setPriority = async (channelId: number, priority: number) => {
+  try {
+    const channel = props.channels.find(ch => ch.index === channelId)
+    if (!channel) return
+
+    const updatedChannel = { ...channel, priority }
+    if (props.channelType === 'gemini') {
+      await api.updateGeminiChannel(channelId, updatedChannel)
+    } else if (props.channelType === 'responses') {
+      await api.updateResponsesChannel(channelId, updatedChannel)
+    } else {
+      await api.updateChannel(channelId, updatedChannel)
+    }
+    emit('refresh')
+  } catch (error) {
+    console.error('Failed to update priority:', error)
+    emit('error', `更新优先级失败: ${error instanceof Error ? error.message : '未知错误'}`)
+  }
+}
+
 // 组件挂载时加载指标并启动延迟过期检查定时器
 onMounted(() => {
   refreshMetrics()
@@ -856,15 +915,39 @@ defineExpose({
   justify-content: center;
   width: 28px;
   height: 28px;
+}
+
+.priority-badge {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  width: 28px;
+  height: 28px;
   background: rgb(var(--v-theme-primary));
   color: white;
   font-size: 12px;
   font-weight: 700;
   border: 2px solid rgb(var(--v-theme-on-surface));
   text-transform: uppercase;
+  cursor: pointer;
+  transition: all 0.2s ease;
 }
 
-.v-theme--dark .priority-number {
+.priority-badge:hover {
+  transform: scale(1.1);
+  box-shadow: 0 2px 8px rgba(0, 0, 0, 0.2);
+}
+
+/* 优先级颜色编码 */
+.priority-L1 { background: linear-gradient(135deg, #4caf50, #66bb6a); }
+.priority-L2 { background: linear-gradient(135deg, #8bc34a, #9ccc65); }
+.priority-L3 { background: linear-gradient(135deg, #ffc107, #ffca28); }
+.priority-L4 { background: linear-gradient(135deg, #ff9800, #ffa726); }
+.priority-L5 { background: linear-gradient(135deg, #ff5722, #ff7043); }
+.priority-L6 { background: linear-gradient(135deg, #f44336, #ef5350); }
+.priority-L7 { background: linear-gradient(135deg, #9e9e9e, #bdbdbd); }
+
+.v-theme--dark .priority-badge {
   border-color: rgba(255, 255, 255, 0.6);
 }
 

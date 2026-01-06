@@ -22,10 +22,10 @@
           </div>
           <div class="d-flex align-center ga-2">
             <div>
-              <div class="text-h6 font-weight-bold channel-title">
+              <div class="text-body-1 font-weight-medium channel-title">
                 {{ channel.name }}
               </div>
-              <div class="text-caption text-high-emphasis opacity-80">
+              <div class="text-caption text-medium-emphasis">
                 {{ getServiceDisplayName() }}
               </div>
             </div>
@@ -54,6 +54,18 @@
               {{ channel.pinned ? 'mdi-pin' : 'mdi-pin-outline' }}
             </v-icon>
           </v-btn>
+
+          <!-- 优先级徽章 -->
+          <v-chip
+            :color="getPriorityColor()"
+            size="small"
+            variant="tonal"
+            density="comfortable"
+            rounded="pill"
+            class="priority-chip"
+          >
+            <span class="font-weight-bold">L{{ channel.priority ?? 1 }}</span>
+          </v-chip>
 
           <v-chip
             :color="getServiceChipColor()"
@@ -417,6 +429,13 @@ const getServiceIconColor = () => {
   return colorMap[props.channel.serviceType] || 'grey'
 }
 
+// 获取优先级颜色
+const getPriorityColor = () => {
+  const priority = props.channel.priority ?? 1
+  const colors = ['success', 'success', 'info', 'primary', 'warning', 'error', 'grey']
+  return colors[priority - 1] || 'primary'
+}
+
 // 获取服务类型显示名称
 const getServiceDisplayName = () => {
   const nameMap: Record<string, string> = {
@@ -539,6 +558,13 @@ const serviceStyle = computed(() => {
 .service-chip {
   box-shadow: 0 1px 3px rgba(0, 0, 0, 0.06);
   border: none;
+}
+
+.priority-chip {
+  box-shadow: 0 1px 3px rgba(0, 0, 0, 0.06);
+  border: none;
+  min-width: 42px;
+  justify-content: center;
 }
 
 /* --- INDICATORS (LIGHT) --- */

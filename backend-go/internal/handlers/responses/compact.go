@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"regexp"
 	"strings"
+	"time"
 
 	"github.com/BenedictKing/claude-proxy/internal/config"
 	"github.com/BenedictKing/claude-proxy/internal/handlers/common"
@@ -127,6 +128,7 @@ func handleSingleChannelCompact(
 }
 
 // handleMultiChannelCompact 多渠道 compact 请求（带故障转移和亲和性）
+// 实现优先级队列负载均衡：同优先级 Round Robin + user_id 亲和性 + 单渠道重试 + 级联降级
 func handleMultiChannelCompact(
 	c *gin.Context,
 	envCfg *config.EnvConfig,
@@ -135,6 +137,8 @@ func handleMultiChannelCompact(
 	bodyBytes []byte,
 	userID string,
 ) {
+	const maxRetryPerChannel = 2 // 单渠道最大重试次数
+
 	failedChannels := make(map[int]bool)
 	maxAttempts := channelScheduler.GetActiveChannelCount(true)
 	var lastErr *compactError
@@ -147,22 +151,41 @@ func handleMultiChannelCompact(
 
 		upstream := selection.Upstream
 		channelIndex := selection.ChannelIndex
+		channelPriority := selection.Priority
 
-		// 每个渠道尝试所有 key
-		success, successKey, compactErr := tryCompactChannelWithAllKeys(c, upstream, cfgManager, channelScheduler, bodyBytes, envCfg)
+		// 单渠道重试循环
+		var success bool
+		var successKey string
+		var compactErr *compactError
 
-		if success {
-			if successKey != "" {
-				channelScheduler.RecordSuccess(upstream.BaseURL, successKey, true)
+		for retryCount := 0; retryCount <= maxRetryPerChannel; retryCount++ {
+			if retryCount > 0 {
+				// 重试前等待（指数退避：100ms, 200ms）
+				retryDelay := time.Duration(retryCount*100) * time.Millisecond
+				log.Printf("[Compact-Retry] 渠道 [%d] %s 第 %d 次重试，等待 %v", channelIndex, upstream.Name, retryCount, retryDelay)
+				time.Sleep(retryDelay)
 			}
-			channelScheduler.SetTraceAffinity(userID, channelIndex)
-			return
+
+			success, successKey, compactErr = tryCompactChannelWithAllKeys(c, upstream, cfgManager, channelScheduler, bodyBytes, envCfg)
+
+			if success {
+				if successKey != "" {
+					channelScheduler.RecordSuccess(upstream.BaseURL, successKey, true)
+				}
+				// 使用带优先级的亲和性绑定
+				channelScheduler.SetTraceAffinityWithPriority(userID, channelIndex, channelPriority)
+				return
+			}
+
+			// 最后一次重试仍失败，记录错误
+			if retryCount == maxRetryPerChannel && compactErr != nil {
+				lastErr = compactErr
+			}
 		}
 
+		// 该渠道彻底失败，标记并尝试下一个
 		failedChannels[channelIndex] = true
-		if compactErr != nil {
-			lastErr = compactErr
-		}
+		log.Printf("[Compact-Failover] 警告: 渠道 [%d] %s 重试 %d 次后失败，切换到下一个渠道", channelIndex, upstream.Name, maxRetryPerChannel+1)
 	}
 
 	// 所有渠道都失败

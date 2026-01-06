@@ -61,6 +61,7 @@ func Handler(envCfg *config.EnvConfig, cfgManager *config.ConfigManager, channel
 }
 
 // handleMultiChannel 处理多渠道代理请求
+// 实现优先级队列负载均衡：同优先级 Round Robin + user_id 亲和性 + 单渠道重试 + 级联降级
 func handleMultiChannel(
 	c *gin.Context,
 	envCfg *config.EnvConfig,
@@ -71,6 +72,8 @@ func handleMultiChannel(
 	userID string,
 	startTime time.Time,
 ) {
+	const maxRetryPerChannel = 2 // 单渠道最大重试次数
+
 	failedChannels := make(map[int]bool)
 	var lastError error
 	var lastFailoverError *common.FailoverError
@@ -86,30 +89,50 @@ func handleMultiChannel(
 
 		upstream := selection.Upstream
 		channelIndex := selection.ChannelIndex
+		channelPriority := selection.Priority
 
 		if envCfg.ShouldLog("info") {
-			log.Printf("[Messages-Select] 选择渠道: [%d] %s (原因: %s, 尝试 %d/%d)",
-				channelIndex, upstream.Name, selection.Reason, channelAttempt+1, maxChannelAttempts)
+			log.Printf("[Messages-Select] 选择渠道: [%d] %s (原因: %s, 优先级: %d, 尝试 %d/%d)",
+				channelIndex, upstream.Name, selection.Reason, channelPriority, channelAttempt+1, maxChannelAttempts)
 		}
 
-		success, successKey, successBaseURLIdx, failoverErr := tryChannelWithAllKeys(c, envCfg, cfgManager, channelScheduler, upstream, channelIndex, bodyBytes, claudeReq, startTime)
+		// 单渠道重试循环
+		var success bool
+		var successKey string
+		var successBaseURLIdx int
+		var failoverErr *common.FailoverError
 
-		if success {
-			if successKey != "" {
-				channelScheduler.RecordSuccess(upstream.GetAllBaseURLs()[successBaseURLIdx], successKey, false)
+		for retryCount := 0; retryCount <= maxRetryPerChannel; retryCount++ {
+			if retryCount > 0 {
+				// 重试前等待（指数退避：100ms, 200ms）
+				retryDelay := time.Duration(retryCount*100) * time.Millisecond
+				log.Printf("[Messages-Retry] 渠道 [%d] %s 第 %d 次重试，等待 %v", channelIndex, upstream.Name, retryCount, retryDelay)
+				time.Sleep(retryDelay)
 			}
-			channelScheduler.SetTraceAffinity(userID, channelIndex)
-			return
+
+			success, successKey, successBaseURLIdx, failoverErr = tryChannelWithAllKeys(c, envCfg, cfgManager, channelScheduler, upstream, channelIndex, bodyBytes, claudeReq, startTime)
+
+			if success {
+				if successKey != "" {
+					channelScheduler.RecordSuccess(upstream.GetAllBaseURLs()[successBaseURLIdx], successKey, false)
+				}
+				// 使用带优先级的亲和性绑定
+				channelScheduler.SetTraceAffinityWithPriority(userID, channelIndex, channelPriority)
+				return
+			}
+
+			// 最后一次重试仍失败，记录错误
+			if retryCount == maxRetryPerChannel {
+				if failoverErr != nil {
+					lastFailoverError = failoverErr
+					lastError = fmt.Errorf("渠道 [%d] %s 重试 %d 次后失败", channelIndex, upstream.Name, maxRetryPerChannel+1)
+				}
+			}
 		}
 
+		// 该渠道彻底失败，标记并尝试下一个
 		failedChannels[channelIndex] = true
-
-		if failoverErr != nil {
-			lastFailoverError = failoverErr
-			lastError = fmt.Errorf("渠道 [%d] %s 失败", channelIndex, upstream.Name)
-		}
-
-		log.Printf("[Messages-Failover] 警告: 渠道 [%d] %s 所有密钥都失败，尝试下一个渠道", channelIndex, upstream.Name)
+		log.Printf("[Messages-Failover] 警告: 渠道 [%d] %s 重试 %d 次后失败，切换到下一个渠道", channelIndex, upstream.Name, maxRetryPerChannel+1)
 	}
 
 	log.Printf("[Messages-Error] 所有渠道都失败了")

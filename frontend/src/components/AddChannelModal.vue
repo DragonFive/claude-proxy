@@ -148,6 +148,19 @@
               />
             </v-col>
 
+            <v-col cols="12" md="6">
+              <v-select
+                v-model="form.priority"
+                label="优先级 (数字越小优先级越高)"
+                :items="priorityOptions"
+                prepend-inner-icon="mdi-priority-high"
+                variant="outlined"
+                density="comfortable"
+                hint="相同优先级的渠道之间自动负载均衡"
+                persistent-hint
+              />
+            </v-col>
+
             <!-- 基础URL -->
             <v-col cols="12">
               <v-textarea
@@ -875,6 +888,7 @@ const handleQuickSubmit = () => {
   const channelData = {
     name: generatedChannelName.value,
     serviceType: detectedServiceType.value || getDefaultServiceTypeValue(),
+    priority: 1,  // 快速添加默认使用最高优先级
     baseUrl: detectedBaseUrl.value,
     baseUrls: detectedBaseUrls.value,
     apiKeys: detectedApiKeys.value,
@@ -904,6 +918,30 @@ const serviceTypeOptions = computed(() => {
     ]
   }
 })
+
+// 优先级选项（1-7，数字越小优先级越高）
+const priorityOptions = computed(() => {
+  return Array.from({ length: 7 }, (_, i) => {
+    const level = i + 1
+    return {
+      title: `L${level} - ${getPriorityLabel(level)}`,
+      value: level
+    }
+  })
+})
+
+const getPriorityLabel = (level: number): string => {
+  const labels: Record<number, string> = {
+    1: '最高优先级',
+    2: '高优先级',
+    3: '中高优先级',
+    4: '中等优先级',
+    5: '中低优先级',
+    6: '低优先级',
+    7: '最低优先级'
+  }
+  return labels[level] || `优先级 ${level}`
+}
 
 // 全部源模型选项 - 根据渠道类型动态显示
 const allSourceModelOptions = computed(() => {
@@ -971,6 +1009,7 @@ const targetModelPlaceholder = computed(() => {
 const form = reactive({
   name: '',
   serviceType: '' as 'openai' | 'gemini' | 'claude' | 'responses' | '',
+  priority: 1 as number,  // 默认优先级为 1
   baseUrl: '',
   baseUrls: [] as string[],
   website: '',
@@ -1224,6 +1263,7 @@ const maskApiKey = (key: string): string => {
 const resetForm = () => {
   form.name = ''
   form.serviceType = ''
+  form.priority = 1  // 重置为默认优先级
   form.baseUrl = ''
   form.baseUrls = []
   form.website = ''
@@ -1266,6 +1306,7 @@ const resetForm = () => {
 const loadChannelData = (channel: Channel) => {
   form.name = channel.name
   form.serviceType = channel.serviceType
+  form.priority = channel.priority ?? 1  // 默认优先级为 1
   form.baseUrl = channel.baseUrl
   form.baseUrls = channel.baseUrls || []
   form.website = channel.website || ''
@@ -1433,6 +1474,7 @@ const handleSubmit = async () => {
   const channelData: Omit<Channel, 'index' | 'latency' | 'status'> = {
     name: form.name.trim(),
     serviceType: form.serviceType as 'openai' | 'gemini' | 'claude' | 'responses',
+    priority: form.priority,  // 包含优先级
     baseUrl: deduplicatedUrls[0] || '',
     website: form.website.trim(), // 空字符串也需要传递，以便清除已有值
     insecureSkipVerify: form.insecureSkipVerify,

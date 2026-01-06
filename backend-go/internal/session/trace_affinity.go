@@ -8,6 +8,7 @@ import (
 // TraceAffinity 记录 trace 与渠道的亲和关系
 type TraceAffinity struct {
 	ChannelIndex int
+	Priority     int       // 绑定的优先级（用于同优先级内降级）
 	LastUsedAt   time.Time
 }
 
@@ -73,6 +74,34 @@ func (m *TraceAffinityManager) GetPreferredChannel(userID string) (int, bool) {
 	return affinity.ChannelIndex, true
 }
 
+// GetAffinity 获取完整的亲和性记录（包含优先级）
+// 返回亲和性记录和是否存在
+func (m *TraceAffinityManager) GetAffinity(userID string) (*TraceAffinity, bool) {
+	if userID == "" {
+		return nil, false
+	}
+
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+
+	affinity, exists := m.affinity[userID]
+	if !exists {
+		return nil, false
+	}
+
+	// 检查是否过期
+	if time.Since(affinity.LastUsedAt) > m.ttl {
+		return nil, false
+	}
+
+	// 返回副本
+	return &TraceAffinity{
+		ChannelIndex: affinity.ChannelIndex,
+		Priority:     affinity.Priority,
+		LastUsedAt:   affinity.LastUsedAt,
+	}, true
+}
+
 // SetPreferredChannel 设置 user_id 偏好的渠道
 func (m *TraceAffinityManager) SetPreferredChannel(userID string, channelIndex int) {
 	if userID == "" {
@@ -84,6 +113,23 @@ func (m *TraceAffinityManager) SetPreferredChannel(userID string, channelIndex i
 
 	m.affinity[userID] = &TraceAffinity{
 		ChannelIndex: channelIndex,
+		Priority:     0, // 默认优先级，调用方可使用 SetPreferredChannelWithPriority
+		LastUsedAt:   time.Now(),
+	}
+}
+
+// SetPreferredChannelWithPriority 设置 user_id 偏好的渠道（带优先级）
+func (m *TraceAffinityManager) SetPreferredChannelWithPriority(userID string, channelIndex int, priority int) {
+	if userID == "" {
+		return
+	}
+
+	m.mu.Lock()
+	defer m.mu.Unlock()
+
+	m.affinity[userID] = &TraceAffinity{
+		ChannelIndex: channelIndex,
+		Priority:     priority,
 		LastUsedAt:   time.Now(),
 	}
 }
